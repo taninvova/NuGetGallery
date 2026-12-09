@@ -1,0 +1,146 @@
+# Grades one change of the push-model benchmark on NuGetGallery
+# (eval/push/README.md). It does not run from here: eval/push/ci-bench.py
+# copies it into every commit it pushes to the public fork, as
+# .github/workflows/repokb-bench.yml, with windows-2025-vs2026 filled in (repos.toml:
+# ci_runner, or ci_runner_legacy for parents before the 2025 build). Those
+# branches are bench/<task>-<arm>-r<n> (an agent's change),
+# bench/<task>-base (the parent alone) and bench/<task>-gold (the real
+# commit).
+#
+# It builds the solution with the repository's own build.ps1, runs
+# tests/NuGetGallery.Facts, and uploads the artifact bench-result:
+# bench-result.json (build, counts, pass), the test results (facts.trx from
+# `dotnet test`, or facts.xml from the xunit console runner of the older
+# parents) and the last lines of the logs. The workflow run fails unless the
+# build passes and no test fails. Which tests count is decided later, by
+# score-tasks.py, against the parent's own results (bench/<task>-base).
+name: repokb bench
+
+on:
+  push:
+    branches: ['bench/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  grade:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 150
+    env:
+      DOTNET_NOLOGO: true
+      DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+      # NuGet's audit checks the packages against today's advisories, and
+      # the gallery treats warnings as errors: a package that got an
+      # advisory after the commit fails the build (NU1903, seen 2026-12-09
+      # on every parent). The benchmark grades the code, so no audit.
+      NuGetAudit: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      # The .NET SDK the parent's global.json asks for: the runner images
+      # no longer carry the older ones (6.0.300 for the 2024 parents).
+      - uses: actions/setup-dotnet@v4
+        if: hashFiles('global.json') != ''
+        with:
+          global-json-file: global.json
+
+      # From 2025 build.ps1 builds the gallery alone with -SkipCommon
+      # -SkipJobs, as the repository's own CI does; before that it has no
+      # such switches and builds NuGetGallery.sln (views included), and it
+      # runs under Windows PowerShell 5.1: its downloaded init.ps1 joins a
+      # path with a FileInfo, which PowerShell 7 turns into the full path,
+      # so its "already there?" check misses and Move-Item fails (seen
+      # 2026-12-09).
+      - name: Build
+        id: build
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $sdkEra = (Get-Content build.ps1 -Raw) -match '\[switch\]\$SkipGallery'
+          if ($sdkEra) {
+            .\build.ps1 -Configuration release -BuildNumber ${{ github.run_number }} -SkipArtifacts -SkipCommon -SkipJobs *>&1 | Tee-Object -FilePath build.log
+          } else {
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Configuration release -BuildNumber ${{ github.run_number }} *>&1 | Tee-Object -FilePath build.log
+          }
+          exit $LASTEXITCODE
+
+      - name: Test NuGetGallery.Facts
+        id: test
+        if: steps.build.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $proj = 'tests\NuGetGallery.Facts\NuGetGallery.Facts.csproj'
+          if ((Get-Content $proj -Raw) -match '<Project Sdk=') {
+            dotnet test $proj --no-restore --no-build --configuration release "--logger:trx;LogFileName=$PWD\facts.trx" *>&1 | Tee-Object -FilePath test.log
+          } else {
+            $xunit = Get-ChildItem -Recurse -Path packages -Filter xunit.console.exe | Select-Object -First 1
+            $dll = Get-ChildItem -Recurse -Path tests\NuGetGallery.Facts\bin -Filter NuGetGallery.Facts.dll | Select-Object -First 1
+            if (-not $xunit -or -not $dll) { Write-Error "no xunit.console.exe or NuGetGallery.Facts.dll"; exit 1 }
+            & $xunit.FullName $dll.FullName -xml "$PWD\facts.xml" *>&1 | Tee-Object -FilePath test.log
+          }
+          exit $LASTEXITCODE
+
+      - name: Result
+        if: always()
+        shell: pwsh
+        run: |
+          $r = [ordered]@{
+            sha = '${{ github.sha }}'; branch = '${{ github.ref_name }}'; runner = 'windows-2025-vs2026'
+            build = ('${{ steps.build.outcome }}' -eq 'success'); tests_ran = $false
+            total = 0; passed = 0; failed = 0; skipped = 0; pass = $false
+          }
+          if (Test-Path facts.trx) {
+            [xml]$x = Get-Content facts.trx -Raw
+            $c = $x.TestRun.ResultSummary.Counters
+            $n = { param($k) [int]('0' + $c.GetAttribute($k)) }
+            $r.tests_ran = $true
+            $r.total = & $n 'total'; $r.passed = & $n 'passed'; $r.skipped = & $n 'notExecuted'
+            $r.failed = (& $n 'failed') + (& $n 'error') + (& $n 'timeout') + (& $n 'aborted')
+          } elseif (Test-Path facts.xml) {
+            [xml]$x = Get-Content facts.xml -Raw
+            # GetAttribute: <assembly> has an `errors` attribute and an
+            # <errors> element, and property access returns both.
+            $a = $x.SelectSingleNode('/assemblies/assembly')
+            $n = { param($k) [int]('0' + $a.GetAttribute($k)) }
+            $r.tests_ran = $true
+            $r.total = & $n 'total'; $r.passed = & $n 'passed'; $r.skipped = & $n 'skipped'
+            $r.failed = (& $n 'failed') + (& $n 'errors')
+          }
+          $r.pass = $r.build -and $r.tests_ran -and $r.total -gt 0 -and $r.failed -eq 0
+          $r | ConvertTo-Json | Set-Content bench-result.json
+          $verdict = if ($r.pass) { 'PASS' } else { 'FAIL' }
+          $built = if ($r.build) { 'ok' } else { 'failed' }
+          "### ${verdict}: build $built, NuGetGallery.Facts $($r.passed) passed, $($r.failed) failed, $($r.skipped) skipped of $($r.total)" |
+            Out-File -Append -FilePath $env:GITHUB_STEP_SUMMARY
+          foreach ($f in 'build.log', 'test.log') {
+            if (Test-Path $f) { Get-Content $f -Tail 200 | Set-Content "$f.tail.txt" }
+          }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-result
+          path: |
+            bench-result.json
+            facts.trx
+            facts.xml
+            build.log.tail.txt
+            test.log.tail.txt
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Verdict
+        if: always()
+        shell: pwsh
+        run: |
+          $r = Get-Content bench-result.json -Raw | ConvertFrom-Json
+          if (-not $r.pass) { exit 1 }
